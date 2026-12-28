@@ -1,0 +1,48 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Python: Current File",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "env": {
+                "PYTHONPATH": "${workspaceFolder}"
+            }
+        },
+        {
+            "name": "Build a cantilever grid",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "examples.build_cantilever_grid",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "Merge the cantilever and stub",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "examples.merge_cantilever_and_stub",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "Verify and export the Hex8 mesh",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "examples.verify_and_export_hex8_mesh",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "View a saved micromesh",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "examples.view_micromesh",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        }
+    ]
+}

@@ -1,0 +1,9 @@
+{
+    "terminal.integrated.env.windows": {
+        "FEM_MICROMESH_ROOT": "${workspaceFolder}_Outputs"
+    },
+    "python.analysis.extraPaths": [
+        "${workspaceFolder}"
+    ],
+    "python.terminal.executeInFileDir": false
+}
