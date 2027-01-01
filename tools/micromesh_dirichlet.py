@@ -5,9 +5,10 @@ import numpy as np
 import pyvista as pv
 from tools.mesh_paths import resolve_mesh, export_path
 from tools.micromesh_gen import validate_connectivity
+from tools.mesh_progress import stage
 
 
-def validate_mesh(grid):
+def validate_mesh(grid, *, verified=None):
     if not isinstance(grid, pv.UnstructuredGrid) or not grid.n_cells or not np.all(grid.celltypes == pv.CellType.HEXAHEDRON):
         raise ValueError('Expected a nonempty Hex8 unstructured grid.')
     x,y,z = (np.unique(grid.points[:,i]) for i in range(3))
@@ -17,7 +18,7 @@ def validate_mesh(grid):
     zz = grid.points[grid.cell_connectivity.reshape(-1,8),2]
     if r.shape != (grid.n_cells,) or not np.all(((r==1)&(zz.max(axis=1)<=0))|((r==0)&(zz.min(axis=1)>=0))):
         raise ValueError('Invalid region tags or interface geometry.')
-    validate_connectivity(grid,(len(x)-1,len(y)-1,np.count_nonzero(z>0)),(len(x)-1,len(y)-1,np.count_nonzero(z<0)))
+    validate_connectivity(grid,(len(x)-1,len(y)-1,np.count_nonzero(z>0)),(len(x)-1,len(y)-1,np.count_nonzero(z<0)), verified=verified)
 
 
 def apply_dirichlet(grid, release_depth=1.0):
@@ -42,8 +43,8 @@ def apply_dirichlet(grid, release_depth=1.0):
 def export(grid, source, output):
     if output.suffix.lower() not in ('.vtk','.vtu') or output.resolve()==source.resolve():
         raise ValueError('Use a different output filename ending in .vtk or .vtu.')
-    grid.save(output,binary=True)
-    loaded = pv.read(output)
+    stage("VTK binary export", grid.save, output,binary=True)
+    loaded = stage("VTK round-trip read", pv.read, output)
     for name in ('points','cell_connectivity','celltypes','offset'):
         if not np.array_equal(getattr(grid,name),getattr(loaded,name)):
             raise ValueError(f'Round-trip mismatch: {name}')
@@ -62,12 +63,13 @@ def main():
     a=p.parse_args()
     try:
         source=resolve_mesh(a.mesh)
-        grid=pv.read(source)
-        validate_mesh(grid)
-        apply_dirichlet(grid,a.release_depth)
+        grid=stage("read raw mesh", pv.read, source)
+        stage("validate raw mesh", validate_mesh, grid)
+        stage("Dirichlet tagging", apply_dirichlet, grid,a.release_depth)
         export(grid,source,export_path(a.output or Path(source.stem + '_dirichlet' + source.suffix)))
     except (ValueError,OSError,KeyError) as e:
         p.exit(1,f'ERROR: {e}\n')
 
 if __name__=='__main__':
     main()
+
