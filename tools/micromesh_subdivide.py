@@ -8,6 +8,7 @@ import numpy as np
 import pyvista as pv
 from tools.mesh_paths import resolve_mesh, export_path
 from tools.hex8_fem import reorder_grid_hex8_fem
+from tools.mesh_progress import stage
 from tools.micromesh_dirichlet import validate_mesh, apply_dirichlet, export
 
 
@@ -108,8 +109,8 @@ def subdivide(grid, ids, divisions, rings=0, max_cells=1000000, *,
     new.cell_data['region']=grid.cell_data['region'][parents]
     new.cell_data['parent_element_id']=parents
     new.field_data['length_units']=['inches']
-    new=reorder_grid_hex8_fem(new)
-    validate_mesh(new)
+    new, proof=reorder_grid_hex8_fem(new, return_verified=True)
+    validate_mesh(new, verified=proof)
     if 'release_depth' not in grid.field_data or 'fixed_dofs' not in grid.point_data:
         raise ValueError('Apply Dirichlet conditions before refinement.')
     depth=float(grid.field_data['release_depth'][0])
@@ -135,7 +136,7 @@ def main():
     a=p.parse_args()
     try:
         source=resolve_mesh(a.mesh)
-        grid=pv.read(source)
+        grid=stage("read refinement source", pv.read, source)
         if a.csv:
             elements, nodes = read_selection(a.csv)
             a.elements.extend(elements)
@@ -145,10 +146,11 @@ def main():
             a.divisions = [1, 1, 1]
             a.divisions[('x','y','z').index(axis.lower())] = int(count)
         div=a.divisions or {'xy':(2,2,1),'xz':(2,1,2),'yz':(1,2,2)}[a.four]
-        new=subdivide(grid,a.elements,div,a.rings,a.max_cells,nodes=a.nodes,node_rings=a.node_rings,local=a.local)
+        new=stage("refine selected cells", subdivide, grid,a.elements,div,a.rings,a.max_cells,nodes=a.nodes,node_rings=a.node_rings,local=a.local)
         export(new,source,export_path(a.output or Path(source.stem + ('_local' if a.local else '_refined') + source.suffix)))
     except (ValueError,OSError,KeyError) as e:
         p.exit(1,f'ERROR: {e}\n')
 
 if __name__=='__main__':
     main()
+
