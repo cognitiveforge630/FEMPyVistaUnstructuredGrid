@@ -309,3 +309,41 @@ After verifying the mesh geometry, connectivity, tags and solver compatibility, 
 ## Publication notes
 
 Screenshots captured 2026-12-27, provisional RC1. Mesh image density assignments follow the supplied capture sequence; boundary-condition counts are visible in the corresponding screenshots. The subdivision graphics are schematics. Keep generated meshes, caches, private archives and personal paths out of the public repository. Review Git history and metadata separately before publication.
+
+
+## Mesh generation performance development branch
+
+The `perf/mesh-generation` branch keeps the original VTK merge, point order,
+element row order, region/BC definitions, and binary VTK round-trip checks.
+Winding now uses bounded NumPy batches and all eight Gauss Jacobians. A
+second winding pass is skipped only when the reconstructed geometry's
+ordered points, offsets, connectivity and cell types match the checked
+in-process identity. The subsequent standalone Dirichlet tool still
+validates its loaded input. Complete Cartesian incidence is verified using
+every original node, every cell slot and every exact corner reference;
+this proves face incidence (boundary once, interior twice) and interface
+membership. Other conforming inputs retain the explicit face audit.
+
+Every major stage prints start/finish timings and five-second heartbeats;
+winding and corner-incidence batches report actual completed cells, percent,
+throughput and ETA. Native VTK merge, read/write and other opaque operations
+only give elapsed time. The existing vectorized Dirichlet mask is retained.
+
+~~~powershell
+python -m tools.benchmark_mesh --cells 4096
+python -m unittest tools.test_mesh_performance
+# Optional Numba backend; compile overhead is reported separately.
+python -m pip install numba
+$env:NUMBA_NUM_THREADS = "4"
+python -m tools.benchmark_mesh --cells 4096 --numba
+$env:FEM_MESH_NUMBA = "1"  # opt in for generator commands
+~~~
+
+Short Linux fixture (Python 3.12, NumPy 2.3.5, PyVista 0.49.3, VTK 9.3.1):
+4,096 scrambled bricks / 32,768 Gauss points, scalar 1.695 s vs NumPy
+0.0318 s (53.3x), four-thread Numba 0.0276 s after 1.741 s warmup.
+For a separate 1,920-cell generate + tag + VTK read/write CLI fixture,
+wall time including interpreter startup was 4.70 s before vs 2.58 s
+after (1.82x). Original point and cell IDs, connectivity, region tags,
+Dirichlet data, field data and all stored Jacobians matched exactly in
+that VTK fixture. These are small measurements, not D3 predictions.
