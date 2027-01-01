@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pyvista as pv
 
-from tools.hex8_fem import reorder_grid_hex8_fem, verify_grid_hex8_fem, geometry_identity, connectivity
+from tools.hex8_fem import reorder_grid_hex8_fem, verify_grid_hex8_fem, has_verified_geometry, connectivity
 from tools.mesh_progress import Progress, stage
 
 
@@ -21,18 +21,20 @@ def generate_mesh(dimensions, divisions, stub_length, stub_divisions):
     if (nx, ny) != (stub_nx, stub_ny):
         raise ValueError('Stub X/Y divisions must match cantilever X/Y divisions for a conforming interface.')
 
-    cantilever = pv.ImageData(
-        dimensions=(nx+1, ny+1, nz+1),
-        spacing=(Lx/nx, Ly/ny, Lz/nz),
-        origin=(0., 0., 0.)
-    ).cast_to_unstructured_grid()
+    with Progress("build beam structured grid"):
+        cantilever = pv.ImageData(
+            dimensions=(nx+1, ny+1, nz+1),
+            spacing=(Lx/nx, Ly/ny, Lz/nz),
+            origin=(0., 0., 0.)
+        ).cast_to_unstructured_grid()
     # Build the stub with an explicit exact zero interface coordinate.
     x, y, z = np.meshgrid(
         np.unique(cantilever.points[:, 0]),
         np.unique(cantilever.points[:, 1]),
         np.linspace(-stub_length, 0, stub_nz+1), indexing='ij'
     )
-    stub = pv.StructuredGrid(x, y, z).cast_to_unstructured_grid()
+    with Progress("build stub structured grid"):
+        stub = pv.StructuredGrid(x, y, z).cast_to_unstructured_grid()
     cantilever.cell_data['region'] = np.zeros(cantilever.n_cells, dtype=np.int32)
     stub.cell_data['region'] = np.ones(stub.n_cells, dtype=np.int32)
     grid = stage("merge beam and stub", cantilever.merge, stub, merge_points=True, tolerance=0.0)
@@ -50,7 +52,7 @@ def validate_connectivity(grid, divisions, stub_divisions, *, verified=None):
 def _validate_connectivity(grid, divisions, stub_divisions, verified):
     nx, ny, nz = divisions
     sx, sy, sz = stub_divisions
-    if verified is None or geometry_identity(grid) != verified:
+    if not has_verified_geometry(grid, verified):
         verify_grid_hex8_fem(grid)
     else:
         print("Verified winding identity unchanged; no duplicate Gauss pass", flush=True)
@@ -153,14 +155,15 @@ def main():
         args.output = export_path(args.output)
         stage("VTK binary export", grid.save, args.output, binary=True)
         loaded = stage("VTK round-trip read", pv.read, args.output)
-        for name in ('points','cell_connectivity','celltypes','offset'):
-            if not np.array_equal(getattr(grid,name), getattr(loaded,name)):
-                raise ValueError(f'Export round-trip mismatch: {name}')
-        for name in ('region','detJ','min_detJ','max_detJ'):
-            if not np.array_equal(grid.cell_data[name], loaded.cell_data[name]):
-                raise ValueError(f'Export round-trip mismatch: {name}')
-        if not np.array_equal(grid.field_data['length_units'], loaded.field_data['length_units']):
-            raise ValueError('Export round-trip mismatch: length_units')
+        with Progress("VTK round-trip data comparison"):
+            for name in ('points','cell_connectivity','celltypes','offset'):
+                if not np.array_equal(getattr(grid,name), getattr(loaded,name)):
+                    raise ValueError(f'Export round-trip mismatch: {name}')
+            for name in ('region','detJ','min_detJ','max_detJ'):
+                if not np.array_equal(grid.cell_data[name], loaded.cell_data[name]):
+                    raise ValueError(f'Export round-trip mismatch: {name}')
+            if not np.array_equal(grid.field_data['length_units'], loaded.field_data['length_units']):
+                raise ValueError('Export round-trip mismatch: length_units')
         print('EXPORT ROUND-TRIP: PASS')
         print(f'Mesh saved: {args.output.resolve()}')
     except (ValueError, OSError) as exc:
