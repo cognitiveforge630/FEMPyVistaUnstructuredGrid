@@ -5,7 +5,7 @@ import numpy as np
 import pyvista as pv
 from tools.mesh_paths import resolve_mesh, export_path
 from tools.micromesh_gen import validate_connectivity
-from tools.mesh_progress import stage
+from tools.mesh_progress import Progress, stage
 
 
 def validate_mesh(grid, *, verified=None):
@@ -45,13 +45,14 @@ def export(grid, source, output):
         raise ValueError('Use a different output filename ending in .vtk or .vtu.')
     stage("VTK binary export", grid.save, output,binary=True)
     loaded = stage("VTK round-trip read", pv.read, output)
-    for name in ('points','cell_connectivity','celltypes','offset'):
-        if not np.array_equal(getattr(grid,name),getattr(loaded,name)):
-            raise ValueError(f'Round-trip mismatch: {name}')
-    for attr in ('point_data','cell_data','field_data'):
-        a,b = getattr(grid,attr),getattr(loaded,attr)
-        if set(a.keys()) != set(b.keys()) or any(not np.array_equal(a[k],b[k]) for k in a.keys()):
-            raise ValueError(f'Round-trip mismatch: {attr}')
+    with Progress("VTK round-trip data comparison"):
+        for name in ('points','cell_connectivity','celltypes','offset'):
+            if not np.array_equal(getattr(grid,name),getattr(loaded,name)):
+                raise ValueError(f'Round-trip mismatch: {name}')
+        for attr in ('point_data','cell_data','field_data'):
+            a,b = getattr(grid,attr),getattr(loaded,attr)
+            if set(a.keys()) != set(b.keys()) or any(not np.array_equal(a[k],b[k]) for k in a.keys()):
+                raise ValueError(f'Round-trip mismatch: {attr}')
     print(f'EXPORT ROUND-TRIP: PASS\nMesh saved: {output}')
 
 
