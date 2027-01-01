@@ -139,6 +139,8 @@ def order_hex8_fem(nodes, tol=1e-12):
 # Bounded batches preserve original rows and use all eight Gauss points.
 from tools.mesh_progress import Progress
 from hashlib import sha256
+from time import perf_counter
+from dataclasses import dataclass
 import os
 
 NATURAL = np.array([[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],
@@ -174,7 +176,8 @@ if njit is not None:
                 out[i,k] = lookup[CODES[k]]
         return out
 
-def checked_batch(xyz, tol=1e-12, parallel=False):
+def checked_batch(xyz, tol=1e-12, parallel=False, profile=None):
+    start = perf_counter()
     xyz = np.asarray(xyz, dtype=float)
     if xyz.ndim != 3 or xyz.shape[1:] != (8,3) or not np.isfinite(xyz).all():
         raise ValueError("Invalid or nonfinite Hex8 coordinates")
@@ -195,6 +198,9 @@ def checked_batch(xyz, tol=1e-12, parallel=False):
     expected = np.where(NATURAL[None,:,:]>0, hi[:,None,:], lo[:,None,:])
     if not np.array_equal(ordered, expected) or np.any(hi <= lo):
         raise ValueError("Element is not an axis-aligned rectangular brick")
+    if profile is not None:
+        profile[0] += perf_counter()-start
+    start = perf_counter()
     rel = ordered - center[:,None,:]
     det = np.empty((len(xyz),8))
     for k, dn in enumerate(DN):
@@ -207,6 +213,8 @@ def checked_batch(xyz, tol=1e-12, parallel=False):
         _, indices[i], det[i] = order_hex8_fem(xyz[i], tol=tol)
     if np.any(det <= threshold[:,None]):
         raise ValueError("Invalid HEX8 Jacobian")
+    if profile is not None:
+        profile[1] += perf_counter()-start
     return indices, det
 
 def connectivity(grid, allow_voxel=False):
@@ -225,12 +233,13 @@ def _checks(grid, reorder):
     output = np.empty_like(conn) if reorder else None
     jacobians = np.empty((grid.n_cells,8))
     count = 0
+    profile = [0.,0.]
     with Progress("winding and eight Gauss Jacobians", grid.n_cells) as progress:
         for start in range(0, len(conn), BATCH):
             end = min(start+BATCH, len(conn))
             ids = conn[start:end]
             try:
-                index, det = checked_batch(grid.points[ids], parallel=os.getenv("FEM_MESH_NUMBA")=="1")
+                index, det = checked_batch(grid.points[ids], parallel=os.getenv("FEM_MESH_NUMBA")=="1", profile=profile)
             except ValueError as exc:
                 raise ValueError(f"Elements {start}:{end}: {exc}") from exc
             changed = np.any(index != np.arange(8), axis=1)
@@ -241,6 +250,7 @@ def _checks(grid, reorder):
                 raise ValueError(f"Element {start+np.flatnonzero(changed)[0]}: Incorrect FEM winding")
             jacobians[start:end] = det
             progress.done = end
+    print(f"[mesh] winding/brick classification {profile[0]:.3f}s | eight Gauss Jacobians {profile[1]:.3f}s", flush=True)
     return output, jacobians, count
 
 def geometry_identity(grid):
@@ -251,6 +261,13 @@ def geometry_identity(grid):
         h.update(str((a.dtype.str,a.shape)).encode())
         h.update(memoryview(a).cast("B"))
     return h.hexdigest()
+
+@dataclass(frozen=True)
+class _VerifiedGeometry:
+    digest: str
+
+def has_verified_geometry(grid, proof):
+    return isinstance(proof, _VerifiedGeometry) and proof.digest == geometry_identity(grid)
 
 def _report(grid, jacobians):
     print("FEM WINDING VERIFICATION: PASS", flush=True)
@@ -274,7 +291,7 @@ def reorder_grid_hex8_fem(grid, *, return_verified=False):
         if not (np.array_equal(fem.points,grid.points) and
                 np.array_equal(connectivity(fem),conn)):
             raise ValueError("VTK reconstruction changed verified geometry")
-        token = geometry_identity(fem)
+        token = _VerifiedGeometry(geometry_identity(fem))
     print(f"Elements reordered: {count}", flush=True)
     if return_verified:
         _report(fem,det)
