@@ -135,166 +135,153 @@ def order_hex8_fem(nodes, tol=1e-12):
     return ordered_xyz, indices, detJ
 
 
-# =========================================
-# REORDER THE ENTIRE UNSTRUCTURED GRID
-# =========================================
 
-def reorder_grid_hex8_fem(grid):
+# Bounded batches preserve original rows and use all eight Gauss points.
+from tools.mesh_progress import Progress
+from hashlib import sha256
+import os
 
-    if grid.n_cells == 0:
-        raise ValueError("Grid contains no elements.")
+NATURAL = np.array([[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],
+                    [-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]])
+CODES = ((NATURAL > 0) * [1,2,4]).sum(axis=1)
+G = 1 / np.sqrt(3.)
+DN = np.array([np.column_stack((NATURAL[:,0]*(1+y*NATURAL[:,1])*(1+z*NATURAL[:,2]),
+                                NATURAL[:,1]*(1+x*NATURAL[:,0])*(1+z*NATURAL[:,2]),
+                                NATURAL[:,2]*(1+x*NATURAL[:,0])*(1+y*NATURAL[:,1])))/8
+               for x,y,z in product([-G,G], repeat=3)])
+BATCH = 16384
 
-    valid_types = [
-        pv.CellType.VOXEL,
-        pv.CellType.HEXAHEDRON
-    ]
+def _numpy_indices(relative):
+    codes = ((relative > 0) * [1,2,4]).sum(axis=2)
+    return np.argsort(codes, axis=1)[:, CODES]
 
-    if not np.all(np.isin(grid.celltypes, valid_types)):
-        raise ValueError("Unsupported element types.")
+# Opt-in parallel corner indexing; NumPy is the dependency-free default.
+# No fastmath, no change to the determinant or acceptance calculation.
+try:
+    from numba import njit, prange
+except ImportError:
+    njit = None
+if njit is not None:
+    @njit(parallel=True, cache=False)
+    def _parallel_indices(relative):
+        out = np.empty((len(relative), 8), np.int64)
+        for i in prange(len(relative)):
+            lookup = np.full(8, -1, np.int64)
+            for j in range(8):
+                code = int(relative[i,j,0]>0) + 2*int(relative[i,j,1]>0) + 4*int(relative[i,j,2]>0)
+                lookup[code] = j
+            for k in range(8):
+                out[i,k] = lookup[CODES[k]]
+        return out
 
-    # Preserve global nodal coordinates and IDs.
+def checked_batch(xyz, tol=1e-12, parallel=False):
+    xyz = np.asarray(xyz, dtype=float)
+    if xyz.ndim != 3 or xyz.shape[1:] != (8,3) or not np.isfinite(xyz).all():
+        raise ValueError("Invalid or nonfinite Hex8 coordinates")
+    center = xyz.mean(axis=1)
+    relative = xyz - center[:,None,:]
+    if np.any(relative == 0):
+        raise ValueError("Ambiguous corner identification")
+    if parallel:
+        if njit is None:
+            raise RuntimeError("FEM_MESH_NUMBA=1 requires numba")
+        indices = _parallel_indices(relative)
+        if np.any(indices < 0):
+            raise ValueError("Missing or duplicate Hex8 corners")
+    else:
+        indices = _numpy_indices(relative)
+    ordered = np.take_along_axis(xyz, indices[:,:,None], axis=1)
+    lo, hi = xyz.min(axis=1), xyz.max(axis=1)
+    expected = np.where(NATURAL[None,:,:]>0, hi[:,None,:], lo[:,None,:])
+    if not np.array_equal(ordered, expected) or np.any(hi <= lo):
+        raise ValueError("Element is not an axis-aligned rectangular brick")
+    rel = ordered - center[:,None,:]
+    det = np.empty((len(xyz),8))
+    for k, dn in enumerate(DN):
+        det[:,k] = np.linalg.det(rel.transpose(0,2,1) @ dn)
+    threshold = tol * (hi-lo).max(axis=1)**3
+    if not np.isfinite(det).all():
+        raise ValueError("Nonfinite Jacobian determinant")
+    near = np.any(np.abs(det-threshold[:,None]) <= 1e-12*threshold[:,None], axis=1)
+    for i in np.flatnonzero(near):
+        _, indices[i], det[i] = order_hex8_fem(xyz[i], tol=tol)
+    if np.any(det <= threshold[:,None]):
+        raise ValueError("Invalid HEX8 Jacobian")
+    return indices, det
 
-    points = grid.points.copy()
+def connectivity(grid, allow_voxel=False):
+    types = [pv.CellType.HEXAHEDRON, pv.CellType.VOXEL] if allow_voxel else [pv.CellType.HEXAHEDRON]
+    n = grid.n_cells
+    if not n or not np.all(np.isin(grid.celltypes, types)):
+        raise ValueError("Empty grid or unsupported element types")
+    c = np.asarray(grid.cell_connectivity)
+    if (c.shape != (8*n,) or not np.array_equal(grid.offset, np.arange(n+1)*8)
+            or c.dtype.kind not in "iu" or c.min()<0 or c.max()>=grid.n_points):
+        raise ValueError("Invalid Hex8 connectivity")
+    return c.reshape(-1,8)
 
-    # Allocate new connectivity.
+def _checks(grid, reorder):
+    conn = connectivity(grid, allow_voxel=reorder)
+    output = np.empty_like(conn) if reorder else None
+    jacobians = np.empty((grid.n_cells,8))
+    count = 0
+    with Progress("winding and eight Gauss Jacobians", grid.n_cells) as progress:
+        for start in range(0, len(conn), BATCH):
+            end = min(start+BATCH, len(conn))
+            ids = conn[start:end]
+            try:
+                index, det = checked_batch(grid.points[ids], parallel=os.getenv("FEM_MESH_NUMBA")=="1")
+            except ValueError as exc:
+                raise ValueError(f"Elements {start}:{end}: {exc}") from exc
+            changed = np.any(index != np.arange(8), axis=1)
+            if reorder:
+                output[start:end] = np.take_along_axis(ids,index,axis=1)
+                count += np.count_nonzero(changed)
+            elif changed.any():
+                raise ValueError(f"Element {start+np.flatnonzero(changed)[0]}: Incorrect FEM winding")
+            jacobians[start:end] = det
+            progress.done = end
+    return output, jacobians, count
 
-    cells = np.empty(
-        (grid.n_cells, 9),
-        dtype=np.int64
-    )
+def geometry_identity(grid):
+    """Content identity includes ordering, offsets, coordinates and cell types."""
+    h = sha256()
+    for arr in (grid.points,grid.cell_connectivity,grid.offset,grid.celltypes):
+        a = np.ascontiguousarray(arr)
+        h.update(str((a.dtype.str,a.shape)).encode())
+        h.update(memoryview(a).cast("B"))
+    return h.hexdigest()
 
-    cells[:, 0] = 8
+def _report(grid, jacobians):
+    print("FEM WINDING VERIFICATION: PASS", flush=True)
+    print(f"Elements verified: {grid.n_cells}; Gauss points verified: {grid.n_cells*8}", flush=True)
+    print(f"Minimum detJ: {jacobians.min():.8f}; Maximum detJ: {jacobians.max():.8f}", flush=True)
 
-    jacobians = np.empty(
-        (grid.n_cells, 8),
-        dtype=float
-    )
-
-    reordered_count = 0
-
-    # Reorder every element in the mesh.
-
-    for cell_id in range(grid.n_cells):
-
-        cell = grid.get_cell(cell_id)
-
-        global_ids = np.asarray(
-            cell.point_ids,
-            dtype=np.int64
-        )
-
-        xyz = points[global_ids]
-
-        try:
-
-            ordered_xyz, indices, detJ = (
-                order_hex8_fem(xyz)
-            )
-
-        except ValueError as exc:
-
-            raise ValueError(
-                f"Element {cell_id}: {exc}"
-            ) from exc
-
-        # Reorder global node references.
-
-        cells[cell_id, 1:] = global_ids[indices]
-
-        jacobians[cell_id] = detJ
-
-        if not np.array_equal(indices, np.arange(8)):
-            reordered_count += 1
-
-    # All elements are now VTK_HEXAHEDRON.
-
-    celltypes = np.full(
-        grid.n_cells,
-        pv.CellType.HEXAHEDRON,
-        dtype=np.uint8
-    )
-
-    # Reconstruct the unstructured grid.
-
-    fem_grid = pv.UnstructuredGrid(
-        cells.ravel(),
-        celltypes,
-        points
-    )
-
-    # Preserve existing mesh data.
-
-    for name in grid.point_data:
-        fem_grid.point_data[name] = (
-            grid.point_data[name].copy()
-        )
-
-    for name in grid.cell_data:
-        fem_grid.cell_data[name] = (
-            grid.cell_data[name].copy()
-        )
-
-    for name in grid.field_data:
-        fem_grid.field_data[name] = (
-            grid.field_data[name].copy()
-        )
-
-    # Store Jacobian information.
-
-    fem_grid.cell_data["detJ"] = jacobians
-
-    fem_grid.cell_data["min_detJ"] = (
-        jacobians.min(axis=1)
-    )
-
-    fem_grid.cell_data["max_detJ"] = (
-        jacobians.max(axis=1)
-    )
-
-    print(f"Elements reordered: {reordered_count}")
-
-    return fem_grid
-
-
-# =========================================
-# VERIFY FEM WINDING ORDER
-# =========================================
+def reorder_grid_hex8_fem(grid, *, return_verified=False):
+    conn, det, count = _checks(grid, True)
+    cells = np.empty((grid.n_cells,9),dtype=np.int64)
+    cells[:,0], cells[:,1:] = 8, conn
+    types = np.full(grid.n_cells,pv.CellType.HEXAHEDRON,dtype=np.uint8)
+    with Progress("reconstruct ordered VTK grid"):
+        fem = pv.UnstructuredGrid(cells.ravel(),types,grid.points.copy())
+        for attr in ("point_data","cell_data","field_data"):
+            for key in getattr(grid,attr):
+                getattr(fem,attr)[key] = getattr(grid,attr)[key].copy()
+        fem.cell_data["detJ"] = det
+        fem.cell_data["min_detJ"] = det.min(axis=1)
+        fem.cell_data["max_detJ"] = det.max(axis=1)
+        # Only the exact constructed and checked ordering can reuse this proof.
+        if not (np.array_equal(fem.points,grid.points) and
+                np.array_equal(connectivity(fem),conn)):
+            raise ValueError("VTK reconstruction changed verified geometry")
+        token = geometry_identity(fem)
+    print(f"Elements reordered: {count}", flush=True)
+    if return_verified:
+        _report(fem,det)
+        return fem, token
+    return fem
 
 def verify_grid_hex8_fem(grid):
-
-    if grid.n_cells == 0:
-        raise ValueError("Grid contains no elements.")
-
-    expected_order = np.arange(8)
-
-    minimum_detJ = np.inf
-    maximum_detJ = -np.inf
-
-    for cell_id in range(grid.n_cells):
-
-        cell = grid.get_cell(cell_id)
-
-        if cell.type != pv.CellType.HEXAHEDRON:
-            raise ValueError(
-                f"Element {cell_id}: Incorrect cell type."
-            )
-
-        xyz = grid.points[cell.point_ids]
-
-        _, indices, detJ = order_hex8_fem(xyz)
-
-        if not np.array_equal(indices, expected_order):
-            raise ValueError(
-                f"Element {cell_id}: Incorrect FEM winding."
-            )
-
-        minimum_detJ = min(minimum_detJ, detJ.min())
-        maximum_detJ = max(maximum_detJ, detJ.max())
-
-    print("\nFEM WINDING VERIFICATION: PASS")
-    print(f"Elements verified: {grid.n_cells}")
-    print(f"Gauss points verified: {grid.n_cells * 8}")
-    print(f"Minimum detJ: {minimum_detJ:.8f}")
-    print(f"Maximum detJ: {maximum_detJ:.8f}")
-
+    _, det, _ = _checks(grid, False)
+    _report(grid,det)
     return True
